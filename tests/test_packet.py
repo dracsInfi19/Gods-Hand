@@ -1,7 +1,7 @@
 import unittest
 
 from sosmesh import packet as pk
-from sosmesh.models import Heartbeat, SosPacket
+from sosmesh.models import Heartbeat, LinkStats, SosPacket
 
 
 def _hb(**kw):
@@ -22,7 +22,9 @@ class TestPacket(unittest.TestCase):
         self.assertEqual(pk.crc16_ccitt(b"123456789"), 0x29B1)
 
     def test_sizes(self):
-        self.assertEqual(len(pk.encode_heartbeat(_hb(), 1)), 19)
+        self.assertEqual(len(pk.encode_heartbeat(_hb(), 1)), 20)
+        nb = {i: LinkStats(-90, 5.0, 0.9) for i in range(1, 4)}
+        self.assertEqual(len(pk.encode_heartbeat(_hb(neighbors=nb), 1)), 20 + 4 * 3)
         self.assertEqual(len(pk.encode_sos(_sos())), 20)
         self.assertEqual(len(pk.encode_ack(5, 42, 1)), 11)
 
@@ -129,13 +131,51 @@ class TestPacket(unittest.TestCase):
             raw = nxt
         self.assertEqual(hops, 4)
 
+    def test_neighbor_list_roundtrip(self):
+        nb = {1: LinkStats(-87.0, 7.5, 0.95), 2: LinkStats(-102.0, -3.25, 0.80)}
+        _, hb = pk.decode(pk.encode_heartbeat(_hb(neighbors=nb), 1))
+        self.assertEqual(set(hb.neighbors), {1, 2})
+        self.assertEqual(hb.neighbors[1], LinkStats(-87.0, 7.5, 0.95))
+        self.assertEqual(hb.neighbors[2], LinkStats(-102.0, -3.25, 0.80))
+
+    def test_neighbor_quantisation_and_limit(self):
+        nb = {i: LinkStats(-60.0 - i, 0.1, 1.0) for i in range(1, 13)}     # 12 neighbours
+        _, hb = pk.decode(pk.encode_heartbeat(_hb(neighbors=nb), 1))
+        self.assertEqual(len(hb.neighbors), pk.MAX_NEIGHBORS)
+        self.assertEqual(set(hb.neighbors), set(range(1, 9)))             # strongest 8 kept
+        self.assertEqual(hb.neighbors[1].snr, 0.0)                         # 0.1 dB -> 0.25 dB steps
+
+    def test_neighbor_count_validation(self):
+        raw = bytearray(pk.encode_heartbeat(_hb(), 1))
+        raw[17] = 9                                                        # claims 9 neighbours
+        raw[-2:] = pk.struct.pack(">H", pk.crc16_ccitt(bytes(raw[:-2])))
+        with self.assertRaises(pk.PacketError):
+            pk.decode(bytes(raw))
+        raw = bytearray(pk.encode_heartbeat(_hb(), 1))
+        raw[17] = 2                                                        # count disagrees with length
+        raw[-2:] = pk.struct.pack(">H", pk.crc16_ccitt(bytes(raw[:-2])))
+        with self.assertRaises(pk.PacketError):
+            pk.decode(bytes(raw))
+
+    def test_relay_forwards_heartbeat_with_neighbors(self):
+        nb = {1: LinkStats(-87.0, 7.5, 0.95)}
+        fwd = pk.relay_forward(pk.encode_heartbeat(_hb(neighbors=nb), 5, ttl=2))
+        h, hb = pk.decode(fwd)
+        self.assertEqual((h.ttl, h.hop_count), (1, 1))
+        self.assertEqual(hb.neighbors[1], LinkStats(-87.0, 7.5, 0.95))
+
     def test_reference_vectors(self):
         """Fixed byte sequences for verifying firmware encoders (see docs/PACKET_FORMAT.md)."""
         hb = Heartbeat(node_id=3, ts=0, battery=76, lat=15.855432, lon=74.512345, hdop=1.2, sats=9)
+        hb2 = Heartbeat(node_id=3, ts=0, battery=76, lat=15.855432, lon=74.512345, hdop=1.2, sats=9,
+                        neighbors={1: LinkStats(-87, 7.5, 0.95), 2: LinkStats(-102, -3.25, 0.80)})
         sos = SosPacket(node_id=5, seq=42, ts=0, kind="trapped", lat=15.855432, lon=74.512345,
                         hdop=1.2, sats=9, battery=76, flags=frozenset({"child", "injured"}), motion="still")
         self.assertEqual(pk.encode_heartbeat(hb, seq=300, ttl=8).hex(" ").upper(),
-                         "00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 54 EC")
+                         "00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 00 F6 71")
+        self.assertEqual(pk.encode_heartbeat(hb2, seq=300, ttl=8).hex(" ").upper(),
+                         "00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 02 "
+                         "01 57 1E 5F 02 66 F3 50 B1 09")
         self.assertEqual(pk.encode_sos(sos, ttl=8).hex(" ").upper(),
                          "01 05 00 2A 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 35 7C B5")
         self.assertEqual(pk.encode_ack(5, 42, seq=7, ttl=8).hex(" ").upper(),

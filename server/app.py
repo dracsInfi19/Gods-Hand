@@ -8,8 +8,16 @@ Serves the dashboard and a small API over the gateway engine output:
   POST /api/incidents/<node>/status     {"status": "acknowledged|dispatched|resolved|new"}
   POST /api/play {"playing": bool} | /api/replay | /api/seek {"i": int}
 
-Data source: the simulator scenario, stepped in real time (replay mode).
+Data sources:
+  replay (default)   the simulator scenario, stepped in real time
+  live               frames built from the gateway radio over a serial port (--serial PORT)
+  fake radio         the same live pipeline fed by a built-in scenario, no hardware (--fake)
+
+  python -m server.app                                    # replay
+  python -m server.app --fake --hb-period 5               # live pipeline, simulated radio
+  python -m server.app --serial COM5 --hb-period 10       # live pipeline, real gateway board
 """
+import argparse
 import contextlib
 import functools
 import io
@@ -40,19 +48,23 @@ def load_frames():
 
 
 class State:
-    def __init__(self):
+    def __init__(self, bridge=None):
         self.cv = threading.Condition()
-        self.frames = load_frames()
+        self.bridge = bridge                  # live mode when set
+        self.frames = [] if bridge else load_frames()
         self.idx, self.playing, self.version = 0, True, 0
         self.status = {}                      # node -> {"status", "ts"}
 
     def payload(self):
-        fr = dict(self.frames[self.idx])
+        fr = dict(self.bridge.snapshot() if self.bridge else self.frames[self.idx])
         fr["sos"] = [dict(q, status=self.status.get(q["node"], {}).get("status", "new"),
                           status_ts=self.status.get(q["node"], {}).get("ts"))
                      for q in fr["sos"]]
-        return {"index": self.idx, "total": len(self.frames), "playing": self.playing,
-                "source": "simulator-replay", "frame": fr}
+        out = {"index": self.idx, "total": len(self.frames) or 1, "playing": self.playing,
+               "source": "live" if self.bridge else "simulator-replay", "frame": fr}
+        if self.bridge:
+            out["radio_stats"] = dict(self.bridge.stats)
+        return out
 
     def bump(self):
         self.version += 1
@@ -62,7 +74,9 @@ class State:
         while True:
             time.sleep(TICK_S)
             with self.cv:
-                if self.playing:
+                if self.bridge:
+                    self.bump()               # live: re-snapshot every tick (watchdog ages with time)
+                elif self.playing:
                     self.idx = (self.idx + 1) % len(self.frames)
                     if self.idx == 0:
                         self.status.clear()
@@ -127,6 +141,8 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             return self._json({"error": "invalid JSON"}, 400)
         with S.cv:
+            if S.bridge and p in (["api", "play"], ["api", "replay"], ["api", "seek"]):
+                return self._json({"error": "playback controls are unavailable in live mode"}, 409)
             if p == ["api", "play"]:
                 S.playing = bool(body.get("playing", True))
             elif p == ["api", "replay"]:
@@ -149,18 +165,48 @@ class Handler(SimpleHTTPRequestHandler):
         self._json({"ok": True})
 
 
-def main(port=8000):
+def start_live(args):
+    """Build the live pipeline: gateway engine + bridge + radio source thread."""
+    from sosmesh.bridge import Bridge, SerialLink, run_reader
+    from sosmesh.gateway import Config, Gateway
+    gw = Gateway(Config(hb_period=args.hb_period))
+    if args.fake:
+        from sosmesh import fake_radio
+        bridge = Bridge(gw)
+        threading.Thread(target=fake_radio.run_realtime, args=(bridge, args.hb_period), daemon=True).start()
+    else:
+        link = SerialLink(args.serial, args.baud)
+        bridge = Bridge(gw, tx=link.write_line)
+        threading.Thread(target=run_reader, args=(bridge, link.lines()), daemon=True).start()
+    return bridge
+
+
+def main(port=8000, bridge=None):
     global S
-    S = State()
+    S = State(bridge)
     threading.Thread(target=S.tick_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     srv.daemon_threads = True
-    print(f"Gods Hand dashboard: http://localhost:{port}  (Ctrl+C to stop)")
+    mode = "live" if bridge else "replay"
+    print(f"Gods Hand dashboard ({mode}): http://localhost:{port}  (Ctrl+C to stop)")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
 
 
+def cli():
+    ap = argparse.ArgumentParser(description="Gods Hand gateway server")
+    ap.add_argument("--port", type=int, default=8000, help="HTTP port (default 8000)")
+    src = ap.add_mutually_exclusive_group()
+    src.add_argument("--serial", metavar="PORT", help="gateway board serial port, e.g. COM5 or /dev/ttyUSB0")
+    src.add_argument("--fake", action="store_true", help="live pipeline fed by a simulated radio (no hardware)")
+    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--hb-period", type=float, default=45.0,
+                    help="node heartbeat period in seconds; sets watchdog timing (use 5-10 for demos)")
+    args = ap.parse_args()
+    main(args.port, start_live(args) if (args.serial or args.fake) else None)
+
+
 if __name__ == "__main__":
-    main()
+    cli()

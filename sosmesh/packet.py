@@ -12,24 +12,27 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
-from .models import Heartbeat, SosPacket
+from .models import Heartbeat, LinkStats, SosPacket
 
 TYPE_HEARTBEAT, TYPE_SOS, TYPE_ACK = 0, 1, 2
 GATEWAY_ID = 0
 DEFAULT_TTL = 8
 
 HEADER_FMT = ">BBHBB"        # type, src_id, seq, ttl, hop_count
-HB_BODY_FMT = ">BiiBB"       # battery, lat_e6, lon_e6, hdop_x10, sats
+HB_BODY_FMT = ">BiiBBB"      # battery, lat_e6, lon_e6, hdop_x10, sats, neighbour_count
+NBR_FMT = ">BBbB"            # neighbour id, -rssi dBm, snr x4 (int8), delivery percent
+MAX_NEIGHBORS = 8
 SOS_BODY_FMT = ">BiiBBB"     # HB body + packed info byte
 ACK_BODY_FMT = ">BH"         # target node id, acknowledged seq
 CRC_FMT = ">H"
 
 HEADER_LEN = struct.calcsize(HEADER_FMT)
 CRC_LEN = struct.calcsize(CRC_FMT)
-HEARTBEAT_LEN = HEADER_LEN + struct.calcsize(HB_BODY_FMT) + CRC_LEN    # 19
+NBR_LEN = struct.calcsize(NBR_FMT)                                      # 4
+HEARTBEAT_MIN_LEN = HEADER_LEN + struct.calcsize(HB_BODY_FMT) + CRC_LEN  # 20 (no neighbours)
 SOS_LEN = HEADER_LEN + struct.calcsize(SOS_BODY_FMT) + CRC_LEN         # 20
 ACK_LEN = HEADER_LEN + struct.calcsize(ACK_BODY_FMT) + CRC_LEN         # 11
-_LEN_BY_TYPE = {TYPE_HEARTBEAT: HEARTBEAT_LEN, TYPE_SOS: SOS_LEN, TYPE_ACK: ACK_LEN}
+_FIXED_LEN = {TYPE_SOS: SOS_LEN, TYPE_ACK: ACK_LEN}
 
 KINDS = ("medical", "trapped", "supplies")
 MOTIONS = ("moving", "still", "dropped")
@@ -91,9 +94,23 @@ def _common_body(lat, lon, battery, hdop, sats):
             max(0, min(255, int(round(hdop * 10)))), _check_u8("sats", sats))
 
 
+def _pack_neighbors(neighbors) -> bytes:
+    """Up to MAX_NEIGHBORS entries (strongest RSSI kept), ordered by node id."""
+    best = sorted(neighbors.items(), key=lambda kv: -kv[1].rssi)[:MAX_NEIGHBORS]
+    out = b""
+    for nid, ls in sorted(best):
+        out += struct.pack(NBR_FMT, _check_u8("neighbour id", nid),
+                           max(0, min(255, int(round(-ls.rssi)))),
+                           max(-128, min(127, int(round(ls.snr * 4)))),
+                           max(0, min(100, int(round(ls.delivery * 100)))))
+    return out
+
+
 def encode_heartbeat(hb: Heartbeat, seq: int, ttl: int = DEFAULT_TTL) -> bytes:
+    nbrs = _pack_neighbors(hb.neighbors)
     body = _header(TYPE_HEARTBEAT, hb.node_id, seq, ttl, hb.hop_count) + struct.pack(
-        HB_BODY_FMT, *_common_body(hb.lat, hb.lon, hb.battery, hb.hdop, hb.sats))
+        HB_BODY_FMT, *_common_body(hb.lat, hb.lon, hb.battery, hb.hdop, hb.sats),
+        len(nbrs) // NBR_LEN) + nbrs
     return _finish(body)
 
 
@@ -125,15 +142,27 @@ def encode_ack(target_id: int, acked_seq: int, seq: int, ttl: int = DEFAULT_TTL)
     return _finish(body)
 
 
+def _expected_len(raw: bytes) -> int:
+    ptype = raw[0]
+    if ptype == TYPE_HEARTBEAT:
+        if len(raw) < HEARTBEAT_MIN_LEN:
+            raise PacketError("heartbeat too short")
+        n = raw[HEADER_LEN + struct.calcsize(HB_BODY_FMT) - 1]
+        if n > MAX_NEIGHBORS:
+            raise PacketError(f"too many neighbours: {n}")
+        return HEARTBEAT_MIN_LEN + NBR_LEN * n
+    if ptype in _FIXED_LEN:
+        return _FIXED_LEN[ptype]
+    raise PacketError(f"unknown packet type {ptype}")
+
+
 def parse_header(raw: bytes) -> Header:
     """Validate length and CRC, then return the header (no payload decoding)."""
     if len(raw) < HEADER_LEN + CRC_LEN:
         raise PacketError("packet too short")
-    ptype = raw[0]
-    if ptype not in _LEN_BY_TYPE:
-        raise PacketError(f"unknown packet type {ptype}")
-    if len(raw) != _LEN_BY_TYPE[ptype]:
-        raise PacketError(f"bad length {len(raw)} for type {ptype}, expected {_LEN_BY_TYPE[ptype]}")
+    want = _expected_len(raw)
+    if len(raw) != want:
+        raise PacketError(f"bad length {len(raw)} for type {raw[0]}, expected {want}")
     if crc16_ccitt(raw[:-CRC_LEN]) != struct.unpack(CRC_FMT, raw[-CRC_LEN:])[0]:
         raise PacketError("CRC mismatch")
     return Header(*struct.unpack(HEADER_FMT, raw[:HEADER_LEN]))
@@ -147,9 +176,17 @@ def decode(raw: bytes, ts: float = 0.0) -> Tuple[Header, Union[Heartbeat, SosPac
         target, acked = struct.unpack(ACK_BODY_FMT, body)
         return h, Ack(target, acked)
     if h.ptype == TYPE_HEARTBEAT:
-        batt, lat, lon, hdop10, sats = struct.unpack(HB_BODY_FMT, body)
+        fixed = struct.calcsize(HB_BODY_FMT)
+        batt, lat, lon, hdop10, sats, n = struct.unpack(HB_BODY_FMT, body[:fixed])
+        nbrs = {}
+        for i in range(n):
+            nid, rssi, snr4, dlv = struct.unpack(NBR_FMT, body[fixed + i * NBR_LEN: fixed + (i + 1) * NBR_LEN])
+            if dlv > 100:
+                raise PacketError("invalid delivery value")
+            nbrs[nid] = LinkStats(rssi=-float(rssi), snr=snr4 / 4.0, delivery=dlv / 100.0)
         return h, Heartbeat(node_id=h.src_id, ts=ts, battery=float(batt), lat=lat / 1e6,
-                            lon=lon / 1e6, hdop=hdop10 / 10.0, sats=sats, hop_count=h.hop_count)
+                            lon=lon / 1e6, hdop=hdop10 / 10.0, sats=sats, hop_count=h.hop_count,
+                            neighbors=nbrs)
     batt, lat, lon, hdop10, sats, info = struct.unpack(SOS_BODY_FMT, body)
     kind_i = info & _KIND_MASK
     motion_i = (info >> _MOTION_SHIFT) & _MOTION_MASK

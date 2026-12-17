@@ -19,7 +19,7 @@ Over-the-air format for the LoRa mesh. Reference implementation: `sosmesh/packet
 | 4 | ttl | 1 | Remaining hops. Decremented by each relay; packet dropped at 0 |
 | 5 | hop_count | 1 | Hops travelled. Incremented by each relay (saturates at 255) |
 
-## Heartbeat (type 0, 19 bytes)
+## Heartbeat (type 0, 20 + 4n bytes, n = 0..8 neighbours)
 
 | Offset | Field | Bytes | Encoding |
 |---|---|---|---|
@@ -29,7 +29,20 @@ Over-the-air format for the LoRa mesh. Reference implementation: `sosmesh/packet
 | 11 | lon | 4 | int32, degrees x 1,000,000 |
 | 15 | hdop | 1 | HDOP x 10, clamped to 255 |
 | 16 | sats | 1 | satellite count |
-| 17 | crc16 | 2 | |
+| 17 | neighbour_count | 1 | n, 0..8 |
+| 18 | neighbours | 4 x n | link-stat entries, ordered by node ID (see below) |
+| 18 + 4n | crc16 | 2 | |
+
+Neighbour entry (4 bytes). A node lists the nodes it hears **directly** (packets received with `hop_count == 0`), measured on its own radio. This is the input of the gateway's routing graph.
+
+| Byte | Field | Encoding |
+|---|---|---|
+| 0 | neighbour_id | node ID |
+| 1 | rssi | -RSSI in dBm as uint8 (87 means -87 dBm) |
+| 2 | snr | SNR x 4 as int8 (0.25 dB steps; range -32..+31.75 dB) |
+| 3 | delivery | percent 0..100, from sequence-number gaps of that neighbour's packets |
+
+If more than 8 neighbours are heard, the 8 with the strongest RSSI are sent. A node keeps a single sequence counter shared by all of its packet types; a retransmission reuses the value.
 
 ## SOS (type 1, 20 bytes)
 
@@ -64,10 +77,16 @@ Reference models: `relay_forward()` and `DuplicateCache` in `sosmesh/packet.py`.
 
 ## Reference test vectors
 
-Heartbeat: node 3, seq 300, ttl 8, hop 0, battery 76, lat 15.855432, lon 74.512345, hdop 1.2, sats 9
+Heartbeat, no neighbours: node 3, seq 300, ttl 8, hop 0, battery 76, lat 15.855432, lon 74.512345, hdop 1.2, sats 9
 
 ```text
-00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 54 EC
+00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 00 F6 71
+```
+
+Heartbeat with two neighbours: same node and values; neighbour 1 (RSSI -87 dBm, SNR 7.5 dB, delivery 95 %) and neighbour 2 (RSSI -102 dBm, SNR -3.25 dB, delivery 80 %)
+
+```text
+00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 02 01 57 1E 5F 02 66 F3 50 B1 09
 ```
 
 SOS: node 5, seq 42, ttl 8, kind trapped, flags child + injured, motion still (info = 0x35), same position and battery
@@ -86,4 +105,4 @@ Firmware encoders must reproduce these byte sequences exactly. `tests/test_packe
 
 ## Air time (reference)
 
-At spreading factor 7, 125 kHz bandwidth, coding rate 4/5, 8-symbol preamble, explicit header and payload CRC enabled, a 20-byte packet is on the order of 50 to 60 ms on air. Verify with the radio library's time-on-air function once the radio parameters are fixed.
+At spreading factor 7, 125 kHz bandwidth, coding rate 4/5, 8-symbol preamble, explicit header and payload CRC enabled, a 20-byte packet is on the order of 50 to 60 ms on air; a heartbeat with 8 neighbours (52 bytes) is roughly twice that. Verify with the radio library's time-on-air function once the radio parameters are fixed.
