@@ -1,0 +1,199 @@
+"""Over-the-air packet format: encoder, decoder and relay helpers.
+
+Byte layout is specified in docs/PACKET_FORMAT.md. All multi-byte fields are
+big-endian. Every packet ends with a CRC16-CCITT-FALSE (poly 0x1021, init
+0xFFFF) computed over all preceding bytes.
+
+The decoder returns the existing Heartbeat / SosPacket models. The node has no
+real-time clock, so the gateway supplies the arrival time as `ts`.
+"""
+import struct
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Optional, Tuple, Union
+
+from .models import Heartbeat, SosPacket
+
+TYPE_HEARTBEAT, TYPE_SOS, TYPE_ACK = 0, 1, 2
+GATEWAY_ID = 0
+DEFAULT_TTL = 8
+
+HEADER_FMT = ">BBHBB"        # type, src_id, seq, ttl, hop_count
+HB_BODY_FMT = ">BiiBB"       # battery, lat_e6, lon_e6, hdop_x10, sats
+SOS_BODY_FMT = ">BiiBBB"     # HB body + packed info byte
+ACK_BODY_FMT = ">BH"         # target node id, acknowledged seq
+CRC_FMT = ">H"
+
+HEADER_LEN = struct.calcsize(HEADER_FMT)
+CRC_LEN = struct.calcsize(CRC_FMT)
+HEARTBEAT_LEN = HEADER_LEN + struct.calcsize(HB_BODY_FMT) + CRC_LEN    # 19
+SOS_LEN = HEADER_LEN + struct.calcsize(SOS_BODY_FMT) + CRC_LEN         # 20
+ACK_LEN = HEADER_LEN + struct.calcsize(ACK_BODY_FMT) + CRC_LEN         # 11
+_LEN_BY_TYPE = {TYPE_HEARTBEAT: HEARTBEAT_LEN, TYPE_SOS: SOS_LEN, TYPE_ACK: ACK_LEN}
+
+KINDS = ("medical", "trapped", "supplies")
+MOTIONS = ("moving", "still", "dropped")
+FLAG_BITS = {"child": 2, "elderly": 3, "injured": 4}
+_KIND_MASK, _MOTION_SHIFT, _MOTION_MASK, _CANCEL_BIT = 0x03, 5, 0x03, 7
+
+
+class PacketError(ValueError):
+    """Raised for malformed, truncated or corrupted packets."""
+
+
+@dataclass(frozen=True)
+class Header:
+    ptype: int
+    src_id: int
+    seq: int
+    ttl: int
+    hop_count: int
+
+
+@dataclass(frozen=True)
+class Ack:
+    target_id: int
+    acked_seq: int
+
+
+def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _finish(body: bytes) -> bytes:
+    return body + struct.pack(CRC_FMT, crc16_ccitt(body))
+
+
+def _check_u8(name: str, v: int) -> int:
+    if not 0 <= int(v) <= 255:
+        raise ValueError(f"{name} out of range 0..255: {v}")
+    return int(v)
+
+
+def _header(ptype, src_id, seq, ttl, hop_count) -> bytes:
+    return struct.pack(HEADER_FMT, ptype, _check_u8("src_id", src_id), int(seq) & 0xFFFF,
+                       _check_u8("ttl", ttl), _check_u8("hop_count", hop_count))
+
+
+def _coord_e6(name: str, v: float, limit: float) -> int:
+    if not -limit <= v <= limit:
+        raise ValueError(f"{name} out of range +-{limit}: {v}")
+    return int(round(v * 1_000_000))
+
+
+def _common_body(lat, lon, battery, hdop, sats):
+    return (max(0, min(100, int(round(battery)))),
+            _coord_e6("lat", lat, 90.0), _coord_e6("lon", lon, 180.0),
+            max(0, min(255, int(round(hdop * 10)))), _check_u8("sats", sats))
+
+
+def encode_heartbeat(hb: Heartbeat, seq: int, ttl: int = DEFAULT_TTL) -> bytes:
+    body = _header(TYPE_HEARTBEAT, hb.node_id, seq, ttl, hb.hop_count) + struct.pack(
+        HB_BODY_FMT, *_common_body(hb.lat, hb.lon, hb.battery, hb.hdop, hb.sats))
+    return _finish(body)
+
+
+def pack_info(kind: str, flags, motion: str, cancel: bool) -> int:
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind: {kind}")
+    if motion not in MOTIONS:
+        raise ValueError(f"unknown motion: {motion}")
+    info = KINDS.index(kind) | (MOTIONS.index(motion) << _MOTION_SHIFT)
+    for f in flags:
+        if f not in FLAG_BITS:
+            raise ValueError(f"unknown flag: {f}")
+        info |= 1 << FLAG_BITS[f]
+    if cancel:
+        info |= 1 << _CANCEL_BIT
+    return info
+
+
+def encode_sos(p: SosPacket, ttl: int = DEFAULT_TTL, hop_count: int = 0) -> bytes:
+    info = pack_info(p.kind, p.flags, p.motion, p.cancel)
+    body = _header(TYPE_SOS, p.node_id, p.seq, ttl, hop_count) + struct.pack(
+        SOS_BODY_FMT, *_common_body(p.lat, p.lon, p.battery, p.hdop, p.sats), info)
+    return _finish(body)
+
+
+def encode_ack(target_id: int, acked_seq: int, seq: int, ttl: int = DEFAULT_TTL) -> bytes:
+    body = _header(TYPE_ACK, GATEWAY_ID, seq, ttl, 0) + struct.pack(
+        ACK_BODY_FMT, _check_u8("target_id", target_id), int(acked_seq) & 0xFFFF)
+    return _finish(body)
+
+
+def parse_header(raw: bytes) -> Header:
+    """Validate length and CRC, then return the header (no payload decoding)."""
+    if len(raw) < HEADER_LEN + CRC_LEN:
+        raise PacketError("packet too short")
+    ptype = raw[0]
+    if ptype not in _LEN_BY_TYPE:
+        raise PacketError(f"unknown packet type {ptype}")
+    if len(raw) != _LEN_BY_TYPE[ptype]:
+        raise PacketError(f"bad length {len(raw)} for type {ptype}, expected {_LEN_BY_TYPE[ptype]}")
+    if crc16_ccitt(raw[:-CRC_LEN]) != struct.unpack(CRC_FMT, raw[-CRC_LEN:])[0]:
+        raise PacketError("CRC mismatch")
+    return Header(*struct.unpack(HEADER_FMT, raw[:HEADER_LEN]))
+
+
+def decode(raw: bytes, ts: float = 0.0) -> Tuple[Header, Union[Heartbeat, SosPacket, Ack]]:
+    """Decode a packet. `ts` is the gateway arrival time (nodes have no RTC)."""
+    h = parse_header(raw)
+    body = raw[HEADER_LEN:-CRC_LEN]
+    if h.ptype == TYPE_ACK:
+        target, acked = struct.unpack(ACK_BODY_FMT, body)
+        return h, Ack(target, acked)
+    if h.ptype == TYPE_HEARTBEAT:
+        batt, lat, lon, hdop10, sats = struct.unpack(HB_BODY_FMT, body)
+        return h, Heartbeat(node_id=h.src_id, ts=ts, battery=float(batt), lat=lat / 1e6,
+                            lon=lon / 1e6, hdop=hdop10 / 10.0, sats=sats, hop_count=h.hop_count)
+    batt, lat, lon, hdop10, sats, info = struct.unpack(SOS_BODY_FMT, body)
+    kind_i = info & _KIND_MASK
+    motion_i = (info >> _MOTION_SHIFT) & _MOTION_MASK
+    if kind_i >= len(KINDS) or motion_i >= len(MOTIONS):
+        raise PacketError("invalid kind or motion code")
+    flags = frozenset(n for n, bit in FLAG_BITS.items() if info & (1 << bit))
+    return h, SosPacket(node_id=h.src_id, seq=h.seq, ts=ts, kind=KINDS[kind_i], lat=lat / 1e6,
+                        lon=lon / 1e6, hdop=hdop10 / 10.0, sats=sats, battery=float(batt),
+                        flags=flags, motion=MOTIONS[motion_i], cancel=bool(info & (1 << _CANCEL_BIT)))
+
+
+def relay_forward(raw: bytes) -> Optional[bytes]:
+    """Relay step: returns the packet to retransmit, or None to drop it.
+
+    Drops corrupted packets and packets with ttl == 0. Otherwise decrements ttl,
+    increments hop_count (saturating at 255) and recomputes the CRC. The payload
+    is not interpreted.
+    """
+    try:
+        h = parse_header(raw)
+    except PacketError:
+        return None
+    if h.ttl == 0:
+        return None
+    body = bytearray(raw[:-CRC_LEN])
+    body[4] = h.ttl - 1
+    body[5] = min(255, h.hop_count + 1)
+    return _finish(bytes(body))
+
+
+class DuplicateCache:
+    """Fixed-capacity (src_id, seq) cache used by relays to suppress loops."""
+
+    def __init__(self, capacity: int = 32):
+        self.capacity = capacity
+        self._seen: "OrderedDict[Tuple[int, int], None]" = OrderedDict()
+
+    def seen(self, src_id: int, seq: int) -> bool:
+        """Return True if already seen; otherwise record it and return False."""
+        key = (src_id, seq)
+        if key in self._seen:
+            self._seen.move_to_end(key)
+            return True
+        self._seen[key] = None
+        if len(self._seen) > self.capacity:
+            self._seen.popitem(last=False)
+        return False

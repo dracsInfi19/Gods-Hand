@@ -1,0 +1,89 @@
+# Packet Format
+
+Over-the-air format for the LoRa mesh. Reference implementation: `sosmesh/packet.py`.
+
+## Conventions
+
+- Byte order: big-endian for all multi-byte fields.
+- Every packet ends with a CRC16-CCITT-FALSE (polynomial 0x1021, initial value 0xFFFF, no reflection, no final XOR) computed over all preceding bytes. Check value: `crc16("123456789") = 0x29B1`.
+- Nodes have no real-time clock. The gateway timestamps each packet on arrival.
+- Relays forward packets without interpreting the payload; they use only the header.
+
+## Header (6 bytes, all packet types)
+
+| Offset | Field | Bytes | Description |
+|---|---|---|---|
+| 0 | type | 1 | 0 = heartbeat, 1 = SOS, 2 = ACK |
+| 1 | src_id | 1 | Originating node ID (gateway = 0) |
+| 2 | seq | 2 | Per-node counter (wraps at 65536). A retransmission reuses the same value |
+| 4 | ttl | 1 | Remaining hops. Decremented by each relay; packet dropped at 0 |
+| 5 | hop_count | 1 | Hops travelled. Incremented by each relay (saturates at 255) |
+
+## Heartbeat (type 0, 19 bytes)
+
+| Offset | Field | Bytes | Encoding |
+|---|---|---|---|
+| 0 | header | 6 | see above |
+| 6 | battery | 1 | percent, 0..100 |
+| 7 | lat | 4 | int32, degrees x 1,000,000 (resolution about 0.11 m) |
+| 11 | lon | 4 | int32, degrees x 1,000,000 |
+| 15 | hdop | 1 | HDOP x 10, clamped to 255 |
+| 16 | sats | 1 | satellite count |
+| 17 | crc16 | 2 | |
+
+## SOS (type 1, 20 bytes)
+
+Heartbeat layout with one packed byte `info` at offset 17; `crc16` moves to offset 18.
+
+| Bits | Field | Values |
+|---|---|---|
+| 1:0 | kind | 0 medical, 1 trapped, 2 supplies (3 invalid) |
+| 2 | child | flag |
+| 3 | elderly | flag |
+| 4 | injured | flag |
+| 6:5 | motion | 0 moving, 1 still, 2 dropped (3 invalid) |
+| 7 | cancel | 1 = cancel the alert identified by (src_id, seq) |
+
+## ACK (type 2, 11 bytes)
+
+| Offset | Field | Bytes | Description |
+|---|---|---|---|
+| 0 | header | 6 | `src_id` = 0 (gateway) |
+| 6 | target_id | 1 | node being acknowledged |
+| 7 | acked_seq | 2 | sequence number being acknowledged |
+| 9 | crc16 | 2 | |
+
+## Relay procedure
+
+1. Verify length and CRC; drop on failure.
+2. Drop if the (`src_id`, `seq`) pair is in the duplicate cache; otherwise record it.
+3. Drop if `ttl == 0`.
+4. Set `ttl = ttl - 1`, `hop_count = hop_count + 1`, recompute CRC, retransmit after a short random delay.
+
+Reference models: `relay_forward()` and `DuplicateCache` in `sosmesh/packet.py`.
+
+## Reference test vectors
+
+Heartbeat: node 3, seq 300, ttl 8, hop 0, battery 76, lat 15.855432, lon 74.512345, hdop 1.2, sats 9
+
+```text
+00 03 01 2C 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 54 EC
+```
+
+SOS: node 5, seq 42, ttl 8, kind trapped, flags child + injured, motion still (info = 0x35), same position and battery
+
+```text
+01 05 00 2A 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 35 7C B5
+```
+
+ACK: target node 5, acknowledged seq 42, ack seq 7, ttl 8
+
+```text
+02 00 00 07 08 00 05 00 2A 7A A1
+```
+
+Firmware encoders must reproduce these byte sequences exactly. `tests/test_packet.py` checks them.
+
+## Air time (reference)
+
+At spreading factor 7, 125 kHz bandwidth, coding rate 4/5, 8-symbol preamble, explicit header and payload CRC enabled, a 20-byte packet is on the order of 50 to 60 ms on air. Verify with the radio library's time-on-air function once the radio parameters are fixed.
