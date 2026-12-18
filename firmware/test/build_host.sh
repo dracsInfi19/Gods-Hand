@@ -1,6 +1,6 @@
 #!/bin/sh
-# Compile the sketch for the PC with mocked Arduino/LoRa. Usage: build_host.sh <out> [-D flags...]
-# Example: build_host.sh /tmp/relay -DNODE_ROLE=ROLE_RELAY -DNODE_ID=3
+# Compile the sketch for the PC with mocked Arduino/LoRa. Usage: sh build_host.sh <out> [-D flags...]
+# Example: sh build_host.sh /tmp/relay -DNODE_ROLE=ROLE_RELAY -DNODE_ID=3
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$1"; shift

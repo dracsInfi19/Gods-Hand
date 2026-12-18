@@ -67,7 +67,7 @@ def main():
     bins = {}
     for name, (role, nid) in ROLES.items():
         bins[name] = f"/tmp/gh_{name}"
-        subprocess.check_call([os.path.join(HERE, "build_host.sh"), bins[name], f"-DNODE_ROLE={role}", f"-DNODE_ID={nid}"] + FLAGS)
+        subprocess.check_call(["sh", os.path.join(HERE, "build_host.sh"), bins[name], f"-DNODE_ROLE={role}", f"-DNODE_ID={nid}"] + FLAGS)
     nodes = {n: Node(n, b) for n, b in bins.items()}
     bridge = Bridge(Gateway(Config(hb_period=1.0)), tx=lambda line: nodes["gw"].send(line + "\n"))
     nodes["gw"].on_line = lambda l: bridge.handle_line(l)
