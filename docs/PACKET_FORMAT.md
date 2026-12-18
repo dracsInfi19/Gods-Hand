@@ -1,6 +1,6 @@
 # Packet Format
 
-Over-the-air format for the LoRa mesh. Reference implementation: `sosmesh/packet.py`.
+Over-the-air format for the LoRa mesh. Reference implementations: `sosmesh/packet.py` (Python) and `firmware/gods_hand_node/packet.h` (C++).
 
 ## Conventions
 
@@ -69,11 +69,11 @@ Heartbeat layout with one packed byte `info` at offset 17; `crc16` moves to offs
 ## Relay procedure
 
 1. Verify length and CRC; drop on failure.
-2. Drop if the (`src_id`, `seq`) pair is in the duplicate cache; otherwise record it.
+2. Drop if the (`src_id`, `seq`) pair was seen within the duplicate window (4 s in the firmware); otherwise record it. A source retransmission arrives after the window and is forwarded again, so the window must stay shorter than the SOS retry interval.
 3. Drop if `ttl == 0`.
 4. Set `ttl = ttl - 1`, `hop_count = hop_count + 1`, recompute CRC, retransmit after a short random delay.
 
-Reference models: `relay_forward()` and `DuplicateCache` in `sosmesh/packet.py`.
+Reference models: `relay_forward()` and `DuplicateCache` in `sosmesh/packet.py`; the firmware implements the same in `packet.h` and `mesh.h`.
 
 ## Reference test vectors
 
@@ -95,13 +95,19 @@ SOS: node 5, seq 42, ttl 8, kind trapped, flags child + injured, motion still (i
 01 05 00 2A 08 00 4C 00 F1 EF 48 04 70 F7 D9 0C 09 35 7C B5
 ```
 
+Same SOS after one relay hop (ttl 7, hop 1)
+
+```text
+01 05 00 2A 07 01 4C 00 F1 EF 48 04 70 F7 D9 0C 09 35 A2 BB
+```
+
 ACK: target node 5, acknowledged seq 42, ack seq 7, ttl 8
 
 ```text
 02 00 00 07 08 00 05 00 2A 7A A1
 ```
 
-Firmware encoders must reproduce these byte sequences exactly. `tests/test_packet.py` checks them.
+Both the Python (`tests/test_packet.py`) and the firmware (`firmware/test/test_core.cpp`) encoders must reproduce these byte sequences exactly.
 
 ## Air time (reference)
 
