@@ -218,19 +218,27 @@ def relay_forward(raw: bytes) -> Optional[bytes]:
 
 
 class DuplicateCache:
-    """Fixed-capacity (src_id, seq) cache used by relays to suppress loops."""
+    """Fixed-capacity (src_id, seq) cache used by relays to suppress loops.
 
-    def __init__(self, capacity: int = 32):
+    With `window` set, an entry only suppresses copies for `window` seconds, so a source
+    retransmission (same seq, sent after the window) is forwarded again. The firmware uses a
+    4 s window, which must stay shorter than the SOS retry interval.
+    """
+
+    def __init__(self, capacity: int = 32, window: Optional[float] = None):
         self.capacity = capacity
-        self._seen: "OrderedDict[Tuple[int, int], None]" = OrderedDict()
+        self.window = window
+        self._seen: "OrderedDict[Tuple[int, int], float]" = OrderedDict()
 
-    def seen(self, src_id: int, seq: int) -> bool:
-        """Return True if already seen; otherwise record it and return False."""
+    def seen(self, src_id: int, seq: int, now: float = 0.0) -> bool:
+        """Return True if a copy was seen within the window; otherwise record it and return False."""
         key = (src_id, seq)
         if key in self._seen:
-            self._seen.move_to_end(key)
-            return True
-        self._seen[key] = None
+            if self.window is None or now - self._seen[key] < self.window:
+                self._seen.move_to_end(key)
+                return True
+        self._seen[key] = now
+        self._seen.move_to_end(key)
         if len(self._seen) > self.capacity:
             self._seen.popitem(last=False)
         return False
